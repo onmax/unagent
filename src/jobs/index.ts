@@ -4,6 +4,7 @@ import type { JobEnqueueOptions, JobEnqueueResult, JobEntry, JobListEntry, JobRe
 import type { NetlifyJobsProviderOptions } from './types/netlify'
 import { provider as envProvider } from 'std-env'
 import { dynamicImport } from '../_internal/dynamic-import'
+import { canResolve } from '../_internal/resolve'
 import { createTaskRunner } from '../task'
 import { NetlifyJobsAdapter } from './adapters'
 import { JobsError } from './errors'
@@ -26,31 +27,9 @@ export function detectJobs(): JobsDetectionResult {
   return { type: 'none' }
 }
 
-function canResolve(moduleName: string): boolean {
-  try {
-    const resolver = (globalThis as { require?: { resolve?: (id: string) => string } }).require?.resolve
-    if (!resolver)
-      throw new Error('no-require-resolve')
-    resolver(moduleName)
-    return true
-  }
-  catch {
-    try {
-      const resolver = (import.meta as { resolve?: (id: string) => string }).resolve
-      if (typeof resolver !== 'function')
-        return false
-      resolver(moduleName)
-      return true
-    }
-    catch {
-      return false
-    }
-  }
-}
-
 export function isJobsAvailable(provider: JobsProvider): boolean {
   if (provider === 'netlify')
-    return canResolve('@netlify/async-workloads')
+    return canResolve(import.meta, '@netlify/async-workloads')
 
   return false
 }

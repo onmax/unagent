@@ -2,6 +2,7 @@ import type { CloudflareSandboxClient, CloudflareSandboxOptions, CloudflareSandb
 import type { SandboxDetectionResult } from './types/common'
 import { provider as envProvider, isWorkerd } from 'std-env'
 import { dynamicImport } from '../_internal/dynamic-import'
+import { canResolve } from '../_internal/resolve'
 import { CloudflareSandboxAdapter, DenoSandboxAdapter, VercelSandboxAdapter } from './adapters'
 import { SandboxError } from './errors'
 import { validateSandboxConfig } from './validation'
@@ -35,43 +36,13 @@ export function detectSandbox(): SandboxDetectionResult {
   return { type: 'none' }
 }
 
-function canResolve(moduleName: string): boolean {
-  try {
-    const resolver = (globalThis as { require?: { resolve?: (id: string) => string } }).require?.resolve
-    if (!resolver)
-      throw new Error('no-require-resolve')
-    resolver(moduleName)
-    return true
-  }
-  catch {
-    try {
-      const resolver = (import.meta as { resolve?: (id: string) => string }).resolve
-      if (typeof resolver !== 'function')
-        return false
-      resolver(moduleName)
-      return true
-    }
-    catch {
-      return false
-    }
-  }
-}
-
 export function isSandboxAvailable(provider: SandboxProvider): boolean {
-  try {
-    if (provider === 'vercel') {
-      return canResolve('@vercel/sandbox')
-    }
-    if (provider === 'cloudflare') {
-      return canResolve('@cloudflare/sandbox')
-    }
-    if (provider === 'deno') {
-      return canResolve('@deno/sandbox')
-    }
-  }
-  catch {
-    return false
-  }
+  if (provider === 'vercel')
+    return canResolve(import.meta, '@vercel/sandbox')
+  if (provider === 'cloudflare')
+    return canResolve(import.meta, '@cloudflare/sandbox')
+  if (provider === 'deno')
+    return canResolve(import.meta, '@deno/sandbox')
   return false
 }
 

@@ -2,28 +2,7 @@ import type { VectorConfigValidationIssue, VectorConfigValidationResult } from '
 import type { VectorProviderOptions } from './types/index'
 import type { PineconeProviderOptions } from './types/pinecone'
 import type { SqliteVecProviderOptions } from './types/sqlite-vec'
-
-function canResolve(moduleName: string): boolean {
-  try {
-    const resolver = (globalThis as { require?: { resolve?: (id: string) => string } }).require?.resolve
-    if (!resolver)
-      throw new Error('no-require-resolve')
-    resolver(moduleName)
-    return true
-  }
-  catch {
-    try {
-      const resolver = (import.meta as { resolve?: (id: string) => string }).resolve
-      if (typeof resolver !== 'function')
-        return false
-      resolver(moduleName)
-      return true
-    }
-    catch {
-      return false
-    }
-  }
-}
+import { canResolve } from '../_internal/resolve'
 
 function sqliteVecValidation(provider: SqliteVecProviderOptions): VectorConfigValidationIssue[] {
   const issues: VectorConfigValidationIssue[] = []
@@ -46,7 +25,7 @@ function sqliteVecValidation(provider: SqliteVecProviderOptions): VectorConfigVa
     })
   }
 
-  if (!canResolve('sqlite-vec')) {
+  if (!canResolve(import.meta, 'sqlite-vec')) {
     issues.push({
       code: 'SQLITE_VEC_PACKAGE_MISSING',
       field: 'package',

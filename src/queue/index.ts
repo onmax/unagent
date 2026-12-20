@@ -8,6 +8,7 @@ import type { QStashQueueProviderOptions } from './types/qstash'
 import type { VercelQueueProviderOptions, VercelQueueSDK } from './types/vercel'
 import { provider as envProvider, isWorkerd } from 'std-env'
 import { dynamicImport } from '../_internal/dynamic-import'
+import { canResolve } from '../_internal/resolve'
 import { CloudflareQueueAdapter, MemoryQueueAdapter, NetlifyQueueAdapter, QStashQueueAdapter, VercelQueueAdapter } from './adapters'
 import { createCloudflareQueueBatchHandler } from './cloudflare-consumer'
 import { QueueError } from './errors'
@@ -41,28 +42,6 @@ export function detectQueue(): QueueDetectionResult {
   return { type: 'none' }
 }
 
-function canResolve(moduleName: string): boolean {
-  try {
-    const resolver = (globalThis as { require?: { resolve?: (id: string) => string } }).require?.resolve
-    if (!resolver)
-      throw new Error('no-require-resolve')
-    resolver(moduleName)
-    return true
-  }
-  catch {
-    try {
-      const resolver = (import.meta as { resolve?: (id: string) => string }).resolve
-      if (typeof resolver !== 'function')
-        return false
-      resolver(moduleName)
-      return true
-    }
-    catch {
-      return false
-    }
-  }
-}
-
 export function isQueueAvailable(provider: QueueProvider): boolean {
   if (provider === 'cloudflare') {
     if (isWorkerd || envProvider === 'cloudflare_workers' || envProvider === 'cloudflare_pages')
@@ -75,10 +54,10 @@ export function isQueueAvailable(provider: QueueProvider): boolean {
   }
 
   if (provider === 'vercel')
-    return canResolve('@vercel/queue')
+    return canResolve(import.meta, '@vercel/queue')
 
   if (provider === 'netlify')
-    return canResolve('@netlify/async-workloads')
+    return canResolve(import.meta, '@netlify/async-workloads')
 
   if (provider === 'qstash')
     return typeof fetch === 'function'
