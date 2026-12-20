@@ -1,11 +1,12 @@
-import type { NetlifySendEventResult } from './netlify-types'
+import type { JobsError } from '../jobs/errors'
+import type { QueueError } from '../queue/errors'
+import type { NetlifySendEventOptions, NetlifySendEventResult } from './netlify-types'
 
-export interface NetlifyDelayOptions {
+interface SendOptions extends NetlifySendEventOptions {
   delaySeconds?: number
-  delayUntil?: number | string
 }
 
-export function toNetlifyDelayUntil(options?: NetlifyDelayOptions): number | string | undefined {
+function toNetlifyDelayUntil(options?: SendOptions): number | string | undefined {
   if (!options)
     return undefined
   if (options.delayUntil !== undefined)
@@ -15,11 +16,33 @@ export function toNetlifyDelayUntil(options?: NetlifyDelayOptions): number | str
   return undefined
 }
 
-export function assertNetlifySendSucceeded(
+export function netlifySendOptions(options: SendOptions, payload?: { data: unknown }): NetlifySendEventOptions {
+  const delayUntil = toNetlifyDelayUntil(options)
+  // Direct sends always pass data, even when undefined. The namespace can omit it.
+  const data = payload ?? (options.data !== undefined ? { data: options.data } : {})
+  return {
+    ...data,
+    ...(delayUntil !== undefined ? { delayUntil } : {}),
+    ...(options.priority !== undefined ? { priority: options.priority } : {}),
+  }
+}
+
+export function netlifySendResult(
   eventName: string,
   response: NetlifySendEventResult,
-  createError: (eventName: string, response: NetlifySendEventResult) => Error,
-): void {
-  if (response.sendStatus === 'failed')
-    throw createError(eventName, response)
+  ProviderError: typeof JobsError | typeof QueueError,
+): { messageId: string, sendStatus: NetlifySendEventResult['sendStatus'] } {
+  if (response.sendStatus === 'failed') {
+    throw new ProviderError(`@netlify/async-workloads AsyncWorkloadsClient.send failed for event "${eventName}"`, {
+      code: 'NETLIFY_SEND_FAILED',
+      provider: 'netlify',
+      upstreamError: response,
+      details: {
+        eventId: response.eventId,
+        eventName,
+        sendStatus: response.sendStatus,
+      },
+    })
+  }
+  return { messageId: response.eventId, sendStatus: response.sendStatus }
 }

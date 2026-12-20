@@ -1,22 +1,9 @@
-import type { NetlifyAsyncWorkloadsClient, NetlifySdk, NetlifySendEventResult } from '../../_internal/netlify-types'
+import type { NetlifyAsyncWorkloadsClient, NetlifySdk } from '../../_internal/netlify-types'
 import type { QueueCapabilities, QueueSendOptions, QueueSendResult } from '../types/common'
 import type { NetlifyQueueNamespace, NetlifyQueueProviderOptions, NetlifyQueueSendOptions, NetlifyQueueSendResult } from '../types/netlify'
-import { assertNetlifySendSucceeded, toNetlifyDelayUntil } from '../../_internal/netlify-send'
+import { netlifySendOptions, netlifySendResult } from '../../_internal/netlify-send'
 import { QueueError } from '../errors'
 import { BaseQueueAdapter } from './base'
-
-function createNetlifySendFailedError(eventName: string, response: NetlifySendEventResult): QueueError {
-  return new QueueError(`@netlify/async-workloads AsyncWorkloadsClient.send failed for event "${eventName}"`, {
-    code: 'NETLIFY_SEND_FAILED',
-    provider: 'netlify',
-    upstreamError: response,
-    details: {
-      eventId: response.eventId,
-      eventName,
-      sendStatus: response.sendStatus,
-    },
-  })
-}
 
 export class NetlifyQueueAdapter extends BaseQueueAdapter {
   readonly provider = 'netlify' as const
@@ -40,15 +27,8 @@ export class NetlifyQueueAdapter extends BaseQueueAdapter {
     if (!this.client || typeof this.client.send !== 'function')
       throw new QueueError('@netlify/async-workloads AsyncWorkloadsClient.send is not available')
 
-    const delayUntil = toNetlifyDelayUntil(options)
-    const response = await this.client.send(this.event, {
-      data: payload,
-      ...(delayUntil !== undefined ? { delayUntil } : {}),
-      ...(options.priority !== undefined ? { priority: options.priority } : {}),
-    })
-    assertNetlifySendSucceeded(this.event, response, createNetlifySendFailedError)
-
-    return { messageId: response.eventId, sendStatus: response.sendStatus }
+    const response = await this.client.send(this.event, netlifySendOptions(options, { data: payload }))
+    return netlifySendResult(this.event, response, QueueError)
   }
 
   override get netlify(): NetlifyQueueNamespace {
@@ -61,15 +41,8 @@ export class NetlifyQueueAdapter extends BaseQueueAdapter {
         if (typeof client.send !== 'function')
           throw new QueueError('@netlify/async-workloads AsyncWorkloadsClient.send is not available')
 
-        const delayUntil = toNetlifyDelayUntil(options)
-        const response = await client.send(eventName, {
-          ...(options.data !== undefined ? { data: options.data } : {}),
-          ...(delayUntil !== undefined ? { delayUntil } : {}),
-          ...(options.priority !== undefined ? { priority: options.priority } : {}),
-        })
-        assertNetlifySendSucceeded(eventName, response, createNetlifySendFailedError)
-
-        return { messageId: response.eventId, sendStatus: response.sendStatus }
+        const response = await client.send(eventName, netlifySendOptions(options))
+        return netlifySendResult(eventName, response, QueueError)
       },
       asyncWorkloadFn: sdk.asyncWorkloadFn as NetlifyQueueNamespace['asyncWorkloadFn'],
       ErrorDoNotRetry: sdk.ErrorDoNotRetry,
