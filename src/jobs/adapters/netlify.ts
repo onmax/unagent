@@ -1,7 +1,7 @@
-import type { NetlifyAsyncWorkloadEvent, NetlifyAsyncWorkloadsClient, NetlifySdk, NetlifySendEventResult } from '../../_internal/netlify-types'
+import type { NetlifyAsyncWorkloadEvent, NetlifyAsyncWorkloadsClient, NetlifySdk } from '../../_internal/netlify-types'
 import type { JobEnqueueOptions, JobEnqueueResult, JobEnvelope, JobResult, RunJobOptions } from '../types/common'
 import type { NetlifyJobsNamespace, NetlifyJobsProviderOptions } from '../types/netlify'
-import { assertNetlifySendSucceeded, toNetlifyDelayUntil } from '../../_internal/netlify-send'
+import { netlifySendOptions, netlifySendResult } from '../../_internal/netlify-send'
 import { JobsError } from '../errors'
 import { BaseJobsAdapter } from './base'
 
@@ -10,19 +10,6 @@ interface NetlifyJobsAdapterOptions {
   sdk: NetlifySdk
   hasJob: (name: string) => boolean
   runJob: (name: string, options?: RunJobOptions) => Promise<JobResult>
-}
-
-function createNetlifySendFailedError(eventName: string, response: NetlifySendEventResult): JobsError {
-  return new JobsError(`@netlify/async-workloads AsyncWorkloadsClient.send failed for event "${eventName}"`, {
-    code: 'NETLIFY_SEND_FAILED',
-    provider: 'netlify',
-    upstreamError: response,
-    details: {
-      eventId: response.eventId,
-      eventName,
-      sendStatus: response.sendStatus,
-    },
-  })
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -103,16 +90,8 @@ export class NetlifyJobsAdapter extends BaseJobsAdapter {
     if (!this.client || typeof this.client.send !== 'function')
       throw new JobsError('@netlify/async-workloads AsyncWorkloadsClient.send is not available')
 
-    const delayUntil = toNetlifyDelayUntil(options)
-    const response = await this.client.send(this.event, {
-      data: envelope,
-      ...(delayUntil !== undefined ? { delayUntil } : {}),
-      ...(options.priority !== undefined ? { priority: options.priority } : {}),
-    })
-
-    assertNetlifySendSucceeded(this.event, response, createNetlifySendFailedError)
-
-    return { messageId: response.eventId, sendStatus: response.sendStatus }
+    const response = await this.client.send(this.event, netlifySendOptions(options, { data: envelope }))
+    return netlifySendResult(this.event, response, JobsError)
   }
 
   private async handleEvent(event: NetlifyAsyncWorkloadEvent): Promise<void> {
