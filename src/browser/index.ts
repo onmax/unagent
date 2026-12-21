@@ -9,6 +9,7 @@ import type { BrowserbaseBrowserProviderOptions } from './types/browserbase'
 import type { CloudflareBrowserProviderOptions } from './types/cloudflare'
 import type { PlaywrightBrowserProviderOptions } from './types/playwright'
 import { provider as envProvider, isWorkerd } from 'std-env'
+import { canResolve } from '../_internal/resolve'
 import { BrowserbaseBrowserAdapter, CloudflareBrowserAdapter, PlaywrightBrowserAdapter } from './adapters'
 import { BrowserError } from './errors'
 
@@ -31,28 +32,6 @@ export function detectBrowser(): BrowserDetectionResult {
   return { type: 'none' }
 }
 
-function canResolve(moduleName: string): boolean {
-  try {
-    const resolver = (globalThis as { require?: { resolve?: (id: string) => string } }).require?.resolve
-    if (!resolver)
-      throw new Error('no-require-resolve')
-    resolver(moduleName)
-    return true
-  }
-  catch {
-    try {
-      const resolver = (import.meta as { resolve?: (id: string) => string }).resolve
-      if (typeof resolver !== 'function')
-        return false
-      resolver(moduleName)
-      return true
-    }
-    catch {
-      return false
-    }
-  }
-}
-
 export function isBrowserAvailable(provider: BrowserProvider): boolean {
   if (provider === 'cloudflare') {
     if (isWorkerd || envProvider === 'cloudflare_workers' || envProvider === 'cloudflare_pages')
@@ -63,14 +42,14 @@ export function isBrowserAvailable(provider: BrowserProvider): boolean {
         return true
     }
 
-    return canResolve('@cloudflare/playwright')
+    return canResolve(import.meta, '@cloudflare/playwright')
   }
 
   if (provider === 'playwright')
-    return canResolve('playwright')
+    return canResolve(import.meta, 'playwright')
 
   if (provider === 'browserbase')
-    return canResolve('@browserbasehq/sdk') && canResolve('playwright')
+    return canResolve(import.meta, '@browserbasehq/sdk') && canResolve(import.meta, 'playwright')
 
   return false
 }

@@ -4,6 +4,7 @@ import type { OpenWorkflowProviderOptions } from './types/openworkflow'
 import type { VercelWorkflowAPI, VercelWorkflowProviderOptions } from './types/vercel'
 import { provider as envProvider, isWorkerd } from 'std-env'
 import { dynamicImport } from '../_internal/dynamic-import'
+import { canResolve, resolveModule } from '../_internal/resolve'
 import { assertCloudflareBinding, CloudflareWorkflowAdapter, OpenWorkflowAdapter, VercelWorkflowAdapter } from './adapters'
 import { WorkflowError } from './errors'
 
@@ -29,31 +30,9 @@ export function detectWorkflow(): WorkflowDetectionResult {
   return { type: 'none' }
 }
 
-function canResolve(moduleName: string): boolean {
-  try {
-    const resolver = (globalThis as { require?: { resolve?: (id: string) => string } }).require?.resolve
-    if (!resolver)
-      throw new Error('no-require-resolve')
-    resolver(moduleName)
-    return true
-  }
-  catch {
-    try {
-      const resolver = (import.meta as { resolve?: (id: string) => string }).resolve
-      if (typeof resolver !== 'function')
-        return false
-      resolver(moduleName)
-      return true
-    }
-    catch {
-      return false
-    }
-  }
-}
-
 export function isWorkflowAvailable(provider: WorkflowProvider): boolean {
   if (provider === 'vercel') {
-    return canResolve('workflow/api')
+    return canResolve(import.meta, 'workflow/api')
   }
 
   if (provider === 'cloudflare') {
@@ -67,7 +46,7 @@ export function isWorkflowAvailable(provider: WorkflowProvider): boolean {
   }
 
   if (provider === 'openworkflow') {
-    return canResolve('openworkflow')
+    return canResolve(import.meta, 'openworkflow')
   }
 
   return false
@@ -75,24 +54,11 @@ export function isWorkflowAvailable(provider: WorkflowProvider): boolean {
 
 async function resolveModulePath(moduleName: string): Promise<string> {
   try {
-    const globalResolver = (globalThis as { require?: { resolve?: (id: string) => string } }).require?.resolve
-    if (globalResolver)
-      return globalResolver(moduleName)
+    return resolveModule(import.meta, moduleName)
   }
   catch {
-    // ignore
+    return moduleName
   }
-
-  try {
-    const resolver = (import.meta as { resolve?: (id: string) => string }).resolve
-    if (resolver)
-      return resolver(moduleName)
-  }
-  catch {
-    // ignore
-  }
-
-  return moduleName
 }
 
 async function loadVercelWorkflowApi(): Promise<VercelWorkflowAPI> {

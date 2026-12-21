@@ -15,6 +15,7 @@ import type { UpstashVectorProviderOptions } from './types/upstash'
 import type { WeaviateProviderOptions } from './types/weaviate'
 import { provider as envProvider, isWorkerd } from 'std-env'
 import { dynamicImport } from '../_internal/dynamic-import'
+import { canResolve } from '../_internal/resolve'
 import { createCloudflareVectorAdapter } from './adapters/cloudflare'
 import { createLibsqlAdapter } from './adapters/libsql'
 import { createPgvectorAdapter } from './adapters/pgvector'
@@ -96,28 +97,6 @@ export function detectVector(): VectorDetectionResult {
   return { type: 'none' }
 }
 
-function canResolve(moduleName: string): boolean {
-  try {
-    const resolver = (globalThis as { require?: { resolve?: (id: string) => string } }).require?.resolve
-    if (!resolver)
-      throw new Error('no-require-resolve')
-    resolver(moduleName)
-    return true
-  }
-  catch {
-    try {
-      const resolver = (import.meta as { resolve?: (id: string) => string }).resolve
-      if (typeof resolver !== 'function')
-        return false
-      resolver(moduleName)
-      return true
-    }
-    catch {
-      return false
-    }
-  }
-}
-
 export function isVectorAvailable(provider: VectorProvider): boolean {
   if (provider === 'cloudflare') {
     if (isWorkerd || envProvider === 'cloudflare_workers' || envProvider === 'cloudflare_pages')
@@ -130,21 +109,21 @@ export function isVectorAvailable(provider: VectorProvider): boolean {
   }
 
   if (provider === 'upstash')
-    return canResolve('@upstash/vector')
+    return canResolve(import.meta, '@upstash/vector')
   if (provider === 'pgvector')
-    return canResolve('pg')
+    return canResolve(import.meta, 'pg')
   if (provider === 'libsql')
-    return canResolve('@libsql/client')
+    return canResolve(import.meta, '@libsql/client')
   if (provider === 'sqlite-vec') {
     const nodeSqlite = globalThis.process?.getBuiltinModule?.('node:sqlite') as typeof import('node:sqlite') | undefined
-    return !!nodeSqlite && canResolve('sqlite-vec')
+    return !!nodeSqlite && canResolve(import.meta, 'sqlite-vec')
   }
   if (provider === 'pinecone')
-    return canResolve('@pinecone-database/pinecone')
+    return canResolve(import.meta, '@pinecone-database/pinecone')
   if (provider === 'qdrant')
-    return canResolve('@qdrant/js-client-rest')
+    return canResolve(import.meta, '@qdrant/js-client-rest')
   if (provider === 'weaviate')
-    return canResolve('weaviate-client')
+    return canResolve(import.meta, 'weaviate-client')
 
   return false
 }
