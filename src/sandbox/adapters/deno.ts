@@ -2,128 +2,47 @@ import type { SandboxCapabilities, SandboxExecOptions, SandboxExecResult, Sandbo
 import type { DenoSandboxChildProcess, DenoSandboxInstance, DenoSandboxNamespace, DenoSandboxSpawnOptions, DenoSandboxVsCode, DenoSandboxVsCodeOptions, SandboxDeno, SandboxEnv, SandboxFs } from '../types/deno'
 import { NotSupportedError, SandboxError } from '../errors'
 import { BaseSandboxAdapter } from './base'
+import { ProcessLogs } from './process-logs'
 
-async function readStream(stream: ReadableStream<Uint8Array>, onChunk?: (chunk: string) => void): Promise<{ text: string }> {
+async function readStream(stream: ReadableStream<Uint8Array> | null, onChunk: (chunk: string) => void): Promise<void> {
+  if (!stream)
+    return
+
   const reader = stream.getReader()
   const decoder = new TextDecoder()
-  let text = ''
   while (true) {
     const { done, value } = await reader.read()
     if (done)
-      break
-    if (value) {
-      const chunk = decoder.decode(value, { stream: true })
-      text += chunk
-      if (onChunk)
-        onChunk(chunk)
-    }
+      return
+    if (value)
+      onChunk(decoder.decode(value, { stream: true }))
   }
-  text += decoder.decode()
-  return { text }
 }
 
-class DenoProcessHandle implements SandboxProcess {
+class DenoProcessHandle extends ProcessLogs implements SandboxProcess {
   readonly id: string
   readonly command: string
   private process: DenoSandboxChildProcess
   private sandbox: DenoSandboxInstance
-  private stdout = ''
-  private stderr = ''
-  private logsPump?: Promise<void>
-  private logsPumpDone = false
-  private logsPumpError?: unknown
-  private logEventWaiters: Array<() => void> = []
 
   constructor(id: string, command: string, process: DenoSandboxChildProcess, sandbox: DenoSandboxInstance) {
+    super()
     this.id = id
     this.command = command
     this.process = process
     this.sandbox = sandbox
   }
 
-  private notifyLogEvent(): void {
-    const waiters = this.logEventWaiters.splice(0, this.logEventWaiters.length)
-    for (const waiter of waiters) {
-      waiter()
-    }
-  }
-
-  private startLogsPump(): void {
-    if (this.logsPump) {
-      return
-    }
-
-    const stdoutStream = this.process.stdout
-    const stderrStream = this.process.stderr
-
-    this.logsPump = (async () => {
-      try {
-        const tasks: Promise<void>[] = []
-        if (stdoutStream) {
-          tasks.push(readStream(stdoutStream, (chunk) => {
-            this.stdout += chunk
-            this.notifyLogEvent()
-          }).then(() => {}))
-        }
-        if (stderrStream) {
-          tasks.push(readStream(stderrStream, (chunk) => {
-            this.stderr += chunk
-            this.notifyLogEvent()
-          }).then(() => {}))
-        }
-        await Promise.all(tasks)
-      }
-      catch (error) {
-        this.logsPumpError = error
-      }
-      finally {
-        this.logsPumpDone = true
-        this.notifyLogEvent()
-      }
-    })()
-  }
-
-  private async waitForLogEvent(timeoutMs: number): Promise<boolean> {
-    if (timeoutMs <= 0 || this.logsPumpDone) {
-      return false
-    }
-
-    return new Promise<boolean>((resolve) => {
-      let timeoutId: ReturnType<typeof setTimeout>
-
-      const onEvent = (): void => {
-        clearTimeout(timeoutId)
-        this.logEventWaiters = this.logEventWaiters.filter(waiter => waiter !== onEvent)
-        resolve(true)
-      }
-
-      timeoutId = setTimeout(() => {
-        this.logEventWaiters = this.logEventWaiters.filter(waiter => waiter !== onEvent)
-        resolve(false)
-      }, timeoutMs)
-
-      this.logEventWaiters.push(onEvent)
-    })
-  }
-
-  private findMatchingLine(regex: RegExp): string | undefined {
-    const combined = `${this.stdout}\n${this.stderr}`
-    for (const line of combined.split('\n')) {
-      if (regex.test(line)) {
-        return line
-      }
-    }
-    return undefined
+  protected readLogs(): Promise<void[]> {
+    const { stdout, stderr } = this.process
+    return Promise.all([
+      readStream(stdout, chunk => this.append('stdout', chunk)),
+      readStream(stderr, chunk => this.append('stderr', chunk)),
+    ])
   }
 
   async kill(signal?: string): Promise<void> {
     await this.process.kill(signal)
-  }
-
-  async logs(): Promise<{ stdout: string, stderr: string }> {
-    this.startLogsPump()
-    await this.waitForLogEvent(10)
-    return { stdout: this.stdout, stderr: this.stderr }
   }
 
   async wait(timeout?: number): Promise<{ exitCode: number }> {
@@ -135,46 +54,6 @@ class DenoProcessHandle implements SandboxProcess {
       : await this.process.status
 
     return { exitCode: waitResult.code }
-  }
-
-  async waitForLog(pattern: string | RegExp, timeout = 30_000): Promise<{ line: string }> {
-    const startTime = Date.now()
-    const regex = typeof pattern === 'string'
-      ? new RegExp(pattern)
-      : new RegExp(pattern.source, pattern.flags.replace(/g/g, ''))
-
-    this.startLogsPump()
-    let matchedLine = this.findMatchingLine(regex)
-    if (matchedLine) {
-      return { line: matchedLine }
-    }
-
-    while (Date.now() - startTime < timeout) {
-      if (this.logsPumpError) {
-        throw this.logsPumpError
-      }
-
-      if (this.logsPumpDone) {
-        matchedLine = this.findMatchingLine(regex)
-        if (matchedLine) {
-          return { line: matchedLine }
-        }
-        throw new SandboxError(`Process exited before log pattern was found: ${pattern}`, 'PROCESS_EXITED')
-      }
-
-      const remaining = timeout - (Date.now() - startTime)
-      await this.waitForLogEvent(Math.min(remaining, 200))
-      matchedLine = this.findMatchingLine(regex)
-      if (matchedLine) {
-        return { line: matchedLine }
-      }
-    }
-
-    if (this.logsPumpError) {
-      throw this.logsPumpError
-    }
-
-    throw new SandboxError(`Timeout waiting for log pattern: ${pattern}`, 'TIMEOUT')
   }
 
   async waitForPort(port: number, opts?: SandboxWaitForPortOptions): Promise<void> {
@@ -319,19 +198,14 @@ export class DenoSandboxAdapter extends BaseSandboxAdapter<'deno'> {
         const stdoutChunks: string[] = []
         const stderrChunks: string[] = []
 
-        const stdoutPromise = child.stdout
-          ? readStream(child.stdout, (chunk) => {
-              stdoutChunks.push(chunk)
-              opts.onStdout?.(chunk)
-            }).then(() => {})
-          : Promise.resolve()
-
-        const stderrPromise = child.stderr
-          ? readStream(child.stderr, (chunk) => {
-              stderrChunks.push(chunk)
-              opts.onStderr?.(chunk)
-            }).then(() => {})
-          : Promise.resolve()
+        const stdoutPromise = readStream(child.stdout, (chunk) => {
+          stdoutChunks.push(chunk)
+          opts.onStdout?.(chunk)
+        })
+        const stderrPromise = readStream(child.stderr, (chunk) => {
+          stderrChunks.push(chunk)
+          opts.onStderr?.(chunk)
+        })
 
         const status = await child.status
         await Promise.all([stdoutPromise, stderrPromise])

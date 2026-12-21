@@ -4,21 +4,16 @@ import { Buffer } from 'node:buffer'
 import { Readable, Writable } from 'node:stream'
 import { NotSupportedError, SandboxError } from '../errors'
 import { BaseSandboxAdapter } from './base'
+import { ProcessLogs } from './process-logs'
 
-class VercelProcessHandle implements SandboxProcess {
+class VercelProcessHandle extends ProcessLogs implements SandboxProcess {
   readonly id: string
   readonly command: string
   private cmdResult: VercelSandboxCommandResult
-  private collectedStdout = ''
-  private collectedStderr = ''
-  private logsGenerator?: AsyncGenerator<{ stream: 'stdout' | 'stderr', data: string }>
-  private logsPump?: Promise<void>
-  private logsPumpDone = false
-  private logsPumpError?: unknown
-  private logEventWaiters: Array<() => void> = []
   private resolvePortUrl?: (port: number) => string
 
   constructor(id: string, command: string, cmdResult: VercelSandboxCommandResult, resolvePortUrl?: (port: number) => string) {
+    super()
     this.id = id
     this.command = command
     this.cmdResult = cmdResult
@@ -29,81 +24,13 @@ class VercelProcessHandle implements SandboxProcess {
     await this.cmdResult.kill()
   }
 
-  private notifyLogEvent(): void {
-    const waiters = this.logEventWaiters.splice(0, this.logEventWaiters.length)
-    for (const waiter of waiters) {
-      waiter()
-    }
+  protected readLogs(): Promise<void> {
+    return this.collect(this.cmdResult.logs())
   }
 
-  private startLogsPump(): void {
-    if (this.logsPump) {
-      return
-    }
-
-    if (!this.logsGenerator) {
-      this.logsGenerator = this.cmdResult.logs()
-    }
-
-    this.logsPump = (async () => {
-      try {
-        for await (const log of this.logsGenerator!) {
-          if (log.stream === 'stdout') {
-            this.collectedStdout += log.data
-          }
-          else {
-            this.collectedStderr += log.data
-          }
-          this.notifyLogEvent()
-        }
-      }
-      catch (error) {
-        this.logsPumpError = error
-      }
-      finally {
-        this.logsPumpDone = true
-        this.notifyLogEvent()
-      }
-    })()
-  }
-
-  private async waitForLogEvent(timeoutMs: number): Promise<boolean> {
-    if (timeoutMs <= 0 || this.logsPumpDone) {
-      return false
-    }
-
-    return new Promise<boolean>((resolve) => {
-      let timeoutId: ReturnType<typeof setTimeout>
-
-      const onEvent = (): void => {
-        clearTimeout(timeoutId)
-        this.logEventWaiters = this.logEventWaiters.filter(waiter => waiter !== onEvent)
-        resolve(true)
-      }
-
-      timeoutId = setTimeout(() => {
-        this.logEventWaiters = this.logEventWaiters.filter(waiter => waiter !== onEvent)
-        resolve(false)
-      }, timeoutMs)
-
-      this.logEventWaiters.push(onEvent)
-    })
-  }
-
-  private findMatchingLine(regex: RegExp): string | undefined {
-    const combined = `${this.collectedStdout}\n${this.collectedStderr}`
-    for (const line of combined.split('\n')) {
-      if (regex.test(line)) {
-        return line
-      }
-    }
-    return undefined
-  }
-
-  async logs(): Promise<{ stdout: string, stderr: string }> {
-    this.startLogsPump()
-    await this.waitForLogEvent(10)
-    return { stdout: this.collectedStdout, stderr: this.collectedStderr }
+  private async collect(logs: ReturnType<VercelSandboxCommandResult['logs']>): Promise<void> {
+    for await (const log of logs)
+      this.append(log.stream, log.data)
   }
 
   async wait(timeout?: number): Promise<{ exitCode: number }> {
@@ -117,42 +44,6 @@ class VercelProcessHandle implements SandboxProcess {
     const rawExitCode = (waitResult as { exitCode?: unknown })?.exitCode
     const exitCode = typeof rawExitCode === 'number' ? rawExitCode : 0
     return { exitCode }
-  }
-
-  async waitForLog(pattern: string | RegExp, timeout = 30_000): Promise<{ line: string }> {
-    const startTime = Date.now()
-    const regex = typeof pattern === 'string'
-      ? new RegExp(pattern)
-      : new RegExp(pattern.source, pattern.flags.replace(/g/g, ''))
-
-    this.startLogsPump()
-    let matchedLine = this.findMatchingLine(regex)
-    if (matchedLine) {
-      return { line: matchedLine }
-    }
-
-    while (Date.now() - startTime < timeout) {
-      if (this.logsPumpError) {
-        throw this.logsPumpError
-      }
-
-      if (this.logsPumpDone) {
-        throw new SandboxError(`Process exited before log pattern was found: ${pattern}`, 'PROCESS_EXITED')
-      }
-
-      const remaining = timeout - (Date.now() - startTime)
-      await this.waitForLogEvent(Math.min(remaining, 200))
-      matchedLine = this.findMatchingLine(regex)
-      if (matchedLine) {
-        return { line: matchedLine }
-      }
-    }
-
-    if (this.logsPumpError) {
-      throw this.logsPumpError
-    }
-
-    throw new SandboxError(`Timeout waiting for log pattern: ${pattern}`, 'TIMEOUT')
   }
 
   async waitForPort(port: number, opts?: SandboxWaitForPortOptions): Promise<void> {
