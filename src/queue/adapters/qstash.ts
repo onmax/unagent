@@ -3,22 +3,18 @@ import type { QStashQueueNamespace } from '../types/qstash'
 import { QueueError } from '../errors'
 import { BaseQueueAdapter } from './base'
 
-function asDurationSeconds(seconds: number): string {
-  return `${seconds}s`
-}
-
-function buildRequestHeaders(token: string, extra?: Record<string, string>): Headers {
+function buildRequestHeaders(token: string, extra: Record<string, string>): Headers {
   const headers = new Headers(extra)
   headers.set('authorization', `Bearer ${token}`)
   return headers
 }
 
-function buildMessageHeaders(options: QueueSendOptions = {}): Record<string, string> {
-  const headers: Record<string, string> = {}
+function buildMessageHeaders(contentType: string, options: QueueSendOptions): Record<string, string> {
+  const headers: Record<string, string> = { 'content-type': contentType }
   if (options.idempotencyKey)
     headers['upstash-deduplication-id'] = options.idempotencyKey
   if (options.delaySeconds !== undefined)
-    headers['upstash-delay'] = asDurationSeconds(options.delaySeconds)
+    headers['upstash-delay'] = `${options.delaySeconds}s`
   return headers
 }
 
@@ -28,8 +24,7 @@ function encodeBody(payload: unknown, contentType?: string): { body: string, con
   return { body: JSON.stringify(payload ?? null), contentType: 'application/json; charset=utf-8' }
 }
 
-async function readJson(res: Response): Promise<any> {
-  const text = await res.text()
+function parseResponse(text: string): any {
   try {
     return text ? JSON.parse(text) : {}
   }
@@ -56,9 +51,23 @@ function mapPublishFailureCode(status: number): string {
 }
 
 function mapStatusToHttpStatus(status: number): number {
-  if (status >= 400 && status < 500)
-    return status
-  return 502
+  return status >= 400 && status < 500 ? status : 502
+}
+
+async function readPublishResponse(res: Response, endpoint: string, operation: 'publish' | 'batch publish'): Promise<any> {
+  const json = parseResponse(await res.text())
+  if (res.ok)
+    return json
+
+  const upstreamError = getUpstreamErrorMessage(json, res.statusText)
+  const code = mapPublishFailureCode(res.status)
+  throw new QueueError(`[qstash] ${operation} failed (${res.status}): ${upstreamError}`, {
+    code,
+    provider: 'qstash',
+    httpStatus: mapStatusToHttpStatus(res.status),
+    upstreamError,
+    details: { status: res.status, statusText: res.statusText, endpoint },
+  })
 }
 
 export class QStashQueueAdapter extends BaseQueueAdapter {
@@ -77,6 +86,14 @@ export class QStashQueueAdapter extends BaseQueueAdapter {
   }
 
   private getDestination(operation: 'send' | 'sendBatch'): string {
+    if (typeof fetch !== 'function') {
+      throw new QueueError('[qstash] fetch is not available in this runtime', {
+        code: 'QSTASH_RUNTIME_UNAVAILABLE',
+        provider: 'qstash',
+        httpStatus: 500,
+      })
+    }
+
     if (!this.destination) {
       throw new QueueError('[qstash] destination is required for publish operations', {
         code: 'QSTASH_CONFIG_INVALID',
@@ -88,69 +105,31 @@ export class QStashQueueAdapter extends BaseQueueAdapter {
         },
       })
     }
+
     return this.destination
   }
 
   async send<T = unknown>(payload: T, options: QueueSendOptions = {}): Promise<QueueSendResult> {
-    if (typeof fetch !== 'function') {
-      throw new QueueError('[qstash] fetch is not available in this runtime', {
-        code: 'QSTASH_RUNTIME_UNAVAILABLE',
-        provider: 'qstash',
-        httpStatus: 500,
-      })
-    }
-
     const destination = this.getDestination('send')
 
     const { body, contentType } = encodeBody(payload, options.contentType)
-    const headers = buildRequestHeaders(this.token, { 'content-type': contentType, ...buildMessageHeaders(options) })
+    const headers = buildRequestHeaders(this.token, buildMessageHeaders(contentType, options))
 
     // QStash publish endpoint expects destination in the path.
     const url = `${this.apiUrl.replace(/\/$/, '')}/v2/publish/${encodeURIComponent(destination)}`
     const res = await fetch(url, { method: 'POST', headers, body })
-    const json = await readJson(res)
-
-    if (!res.ok) {
-      const upstreamError = getUpstreamErrorMessage(json, res.statusText)
-      const code = mapPublishFailureCode(res.status)
-      throw new QueueError(`[qstash] publish failed (${res.status}): ${upstreamError}`, {
-        code,
-        provider: 'qstash',
-        httpStatus: mapStatusToHttpStatus(res.status),
-        upstreamError,
-        details: {
-          status: res.status,
-          statusText: res.statusText,
-          endpoint: url,
-        },
-      })
-    }
-
+    const json = await readPublishResponse(res, url, 'publish')
     const messageId = json?.messageId ?? json?.message_id ?? json?.id
     return { messageId: typeof messageId === 'string' ? messageId : undefined }
   }
 
   override async sendBatch(messages: QueueBatchMessage[], options: QueueSendBatchOptions = {}): Promise<void> {
-    if (typeof fetch !== 'function') {
-      throw new QueueError('[qstash] fetch is not available in this runtime', {
-        code: 'QSTASH_RUNTIME_UNAVAILABLE',
-        provider: 'qstash',
-        httpStatus: 500,
-      })
-    }
-
     const destination = this.getDestination('sendBatch')
-
     const url = `${this.apiUrl.replace(/\/$/, '')}/v2/batch`
-
-    const items = messages.map((m: QueueBatchMessage) => {
-      const { body, contentType } = encodeBody(m.body, m.contentType)
-      const messageHeaders = { 'content-type': contentType, ...buildMessageHeaders({ delaySeconds: options.delaySeconds } as any) }
-      return {
-        destination,
-        headers: messageHeaders,
-        body,
-      }
+    const items = messages.map((message) => {
+      const { body, contentType } = encodeBody(message.body, message.contentType)
+      const headers = buildMessageHeaders(contentType, { delaySeconds: options.delaySeconds })
+      return { destination, headers, body }
     })
 
     const res = await fetch(url, {
@@ -158,22 +137,7 @@ export class QStashQueueAdapter extends BaseQueueAdapter {
       headers: buildRequestHeaders(this.token, { 'content-type': 'application/json; charset=utf-8' }),
       body: JSON.stringify(items),
     })
-    const json = await readJson(res)
-    if (!res.ok) {
-      const upstreamError = getUpstreamErrorMessage(json, res.statusText)
-      const code = mapPublishFailureCode(res.status)
-      throw new QueueError(`[qstash] batch publish failed (${res.status}): ${upstreamError}`, {
-        code,
-        provider: 'qstash',
-        httpStatus: mapStatusToHttpStatus(res.status),
-        upstreamError,
-        details: {
-          status: res.status,
-          statusText: res.statusText,
-          endpoint: url,
-        },
-      })
-    }
+    await readPublishResponse(res, url, 'batch publish')
   }
 
   override get qstash(): QStashQueueNamespace {

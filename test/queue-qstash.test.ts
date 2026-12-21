@@ -128,19 +128,27 @@ describe('queue/qstash provider', () => {
       },
     })
 
-    try {
-      await queue.send({ ok: true })
-      throw new Error('Expected send to fail')
+    const failure = {
+      code: 'QSTASH_AUTH_FAILED',
+      provider: 'qstash',
+      httpStatus: 401,
+      upstreamError: 'unauthorized token',
     }
-    catch (error) {
-      expect(error).toBeInstanceOf(QueueError)
-      expect(error).toMatchObject({
-        code: 'QSTASH_AUTH_FAILED',
-        provider: 'qstash',
-        httpStatus: 401,
-        upstreamError: 'unauthorized token',
-      })
-    }
+    const single = queue.send({ ok: true })
+    await expect(single).rejects.toBeInstanceOf(QueueError)
+    await expect(single).rejects.toMatchObject({
+      ...failure,
+      message: '[qstash] publish failed (401): unauthorized token',
+      details: { status: 401, endpoint: `https://qstash.upstash.io/v2/publish/${encodeURIComponent('https://example.com/webhook')}` },
+    })
+
+    const batch = queue.sendBatch?.([{ body: { ok: true } }])
+    await expect(batch).rejects.toBeInstanceOf(QueueError)
+    await expect(batch).rejects.toMatchObject({
+      ...failure,
+      message: '[qstash] batch publish failed (401): unauthorized token',
+      details: { status: 401, endpoint: 'https://qstash.upstash.io/v2/batch' },
+    })
   })
 })
 
