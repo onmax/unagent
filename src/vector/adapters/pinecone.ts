@@ -1,8 +1,7 @@
 import type { EmbeddingConfig, EmbeddingProvider, VectorDocument, VectorSearchOptions, VectorSearchResult } from '../types'
 import type { PineconeIndexLike, PineconeNamespace } from '../types/pinecone'
 import { resolveEmbedding } from '../embeddings/resolve'
-import { matchesFilter } from '../filter'
-import { extractSnippet } from '../utils/extract-snippet'
+import { indexEmbeddedVectors, searchEmbeddedVectors } from '../utils/hosted-vector'
 import { BaseVectorAdapter } from './base'
 
 export async function createPineconeAdapter(index: PineconeIndexLike, options: { embeddings: EmbeddingConfig, namespace?: string }): Promise<PineconeVectorAdapter> {
@@ -31,74 +30,12 @@ export class PineconeVectorAdapter extends BaseVectorAdapter {
   }
 
   async index(docs: VectorDocument[]): Promise<{ count: number }> {
-    if (docs.length === 0)
-      return { count: 0 }
-
-    const texts = docs.map(d => d.content)
-    const embeddings = await this.embedder(texts)
-
-    if (embeddings.length !== docs.length) {
-      throw new Error(`Embedding count mismatch: expected ${docs.length}, got ${embeddings.length}`)
-    }
-
-    const records = docs.map((doc, i) => ({
-      id: doc.id,
-      values: embeddings[i]!,
-      metadata: {
-        ...doc.metadata,
-        _content: doc.content,
-      },
-    }))
-
-    await this.indexClient.upsert({ records, namespace: this.namespace })
-
-    return { count: docs.length }
+    return indexEmbeddedVectors(docs, texts => this.embedder(texts), records => this.indexClient.upsert({ records, namespace: this.namespace }))
   }
 
   async search(query: string, options: VectorSearchOptions = {}): Promise<VectorSearchResult[]> {
-    const { limit = 10, returnContent = false, returnMetadata = true, returnMeta = true, filter } = options
-    const fetchLimit = filter ? limit * 4 : limit
-
-    const [embedding] = await this.embedder([query])
-    if (!embedding)
-      throw new Error('Failed to generate query embedding')
-
-    const results = await this.indexClient.query({
-      vector: embedding,
-      topK: fetchLimit,
-      includeMetadata: true,
-      namespace: this.namespace,
-    })
-
-    let mapped = (results.matches || []).map((m: any) => {
-      const { _content, ...rest } = m.metadata || {}
-      const meta = Object.keys(rest).length > 0 ? rest : undefined
-      const score = typeof m.score === 'number' ? m.score : 0
-      const result: VectorSearchResult = {
-        id: m.id,
-        score: Math.max(0, Math.min(1, score)),
-      }
-
-      if (returnContent && _content) {
-        const { snippet, highlights } = extractSnippet(_content, query)
-        result.content = snippet
-        if (returnMeta && highlights.length)
-          result._meta = { ...result._meta, highlights }
-      }
-
-      if ((returnMetadata || filter) && meta)
-        result.metadata = meta
-
-      return result
-    })
-
-    if (filter)
-      mapped = mapped.filter(r => matchesFilter(filter, r.metadata))
-
-    if (!returnMetadata)
-      mapped.forEach((r) => { delete r.metadata })
-
-    return mapped.slice(0, limit)
+    return searchEmbeddedVectors(query, options, texts => this.embedder(texts), (vector, topK) =>
+      this.indexClient.query({ vector, topK, includeMetadata: true, namespace: this.namespace }), 0)
   }
 
   override async remove(ids: string[]): Promise<{ count: number }> {
