@@ -1,32 +1,37 @@
 import { describe, expect, it } from 'vitest'
 import { createTaskRunner, TaskError } from '../src/task'
 
-function deferred<T = void>() {
-  let resolve!: (value: T) => void
-  let reject!: (reason?: any) => void
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res
-    reject = rej
-  })
-  return { promise, resolve, reject }
+function createGatedRunner(getResult: (runs: number) => unknown) {
+  const gate = Promise.withResolvers<void>()
+  let runs = 0
+
+  async function run() {
+    runs++
+    await gate.promise
+    return { result: getResult(runs) }
+  }
+
+  const runner = createTaskRunner({ tasks: { t: { run } } })
+  return { runner, gate, getRuns: () => runs }
+}
+
+function createParallelRunner() {
+  const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()]
+  let runs = 0
+
+  async function run() {
+    const index = runs++
+    await gates[index].promise
+    return { result: index }
+  }
+
+  const runner = createTaskRunner({ tasks: { t: { run } } })
+  return { runner, gates, getRuns: () => runs }
 }
 
 describe('task runner', () => {
   it('dedup is stable across payload key order', async () => {
-    const gate = deferred<void>()
-    let runs = 0
-
-    const runner = createTaskRunner({
-      tasks: {
-        t: {
-          async run() {
-            runs++
-            await gate.promise
-            return { result: runs }
-          },
-        },
-      },
-    })
+    const { runner, gate, getRuns } = createGatedRunner(runs => runs)
 
     const p1 = runner.runTask('t', { payload: { a: 1, b: 2 } })
     const p2 = runner.runTask('t', { payload: { b: 2, a: 1 } })
@@ -35,24 +40,11 @@ describe('task runner', () => {
 
     gate.resolve()
     await Promise.all([p1, p2])
-    expect(runs).toBe(1)
+    expect(getRuns()).toBe(1)
   })
 
   it('dedup key generation does not throw on circular payload', async () => {
-    const gate = deferred<void>()
-    let runs = 0
-
-    const runner = createTaskRunner({
-      tasks: {
-        t: {
-          async run() {
-            runs++
-            await gate.promise
-            return { result: true }
-          },
-        },
-      },
-    })
+    const { runner, gate, getRuns } = createGatedRunner(() => true)
 
     const payload: any = {}
     payload.self = payload
@@ -60,24 +52,11 @@ describe('task runner', () => {
     const p = runner.runTask('t', { payload })
     gate.resolve()
     await p
-    expect(runs).toBe(1)
+    expect(getRuns()).toBe(1)
   })
 
   it('dedupeKey overrides computed key', async () => {
-    const gate = deferred<void>()
-    let runs = 0
-
-    const runner = createTaskRunner({
-      tasks: {
-        t: {
-          async run() {
-            runs++
-            await gate.promise
-            return { result: true }
-          },
-        },
-      },
-    })
+    const { runner, gate, getRuns } = createGatedRunner(() => true)
 
     const p1 = runner.runTask('t', { payload: { a: 1 }, dedupeKey: 'k' })
     const p2 = runner.runTask('t', { payload: { a: 2 }, dedupeKey: 'k' })
@@ -86,26 +65,11 @@ describe('task runner', () => {
 
     gate.resolve()
     await Promise.all([p1, p2])
-    expect(runs).toBe(1)
+    expect(getRuns()).toBe(1)
   })
 
   it('dedupe=false disables dedup', async () => {
-    const gates = [deferred<void>(), deferred<void>()]
-    let i = 0
-    let runs = 0
-
-    const runner = createTaskRunner({
-      tasks: {
-        t: {
-          async run() {
-            const idx = i++
-            runs++
-            await gates[idx].promise
-            return { result: idx }
-          },
-        },
-      },
-    })
+    const { runner, gates, getRuns } = createParallelRunner()
 
     const p1 = runner.runTask('t', { payload: { a: 1 }, dedupe: false })
     const p2 = runner.runTask('t', { payload: { a: 1 }, dedupe: false })
@@ -115,26 +79,11 @@ describe('task runner', () => {
     gates[0].resolve()
     gates[1].resolve()
     await Promise.all([p1, p2])
-    expect(runs).toBe(2)
+    expect(getRuns()).toBe(2)
   })
 
   it('dedupeContext=true includes context in key', async () => {
-    const gates = [deferred<void>(), deferred<void>()]
-    let i = 0
-    let runs = 0
-
-    const runner = createTaskRunner({
-      tasks: {
-        t: {
-          async run() {
-            const idx = i++
-            runs++
-            await gates[idx].promise
-            return { result: idx }
-          },
-        },
-      },
-    })
+    const { runner, gates, getRuns } = createParallelRunner()
 
     const p1 = runner.runTask('t', { payload: { a: 1 }, context: { reqId: 1 }, dedupeContext: true })
     const p2 = runner.runTask('t', { payload: { a: 1 }, context: { reqId: 2 }, dedupeContext: true })
@@ -144,7 +93,7 @@ describe('task runner', () => {
     gates[0].resolve()
     gates[1].resolve()
     await Promise.all([p1, p2])
-    expect(runs).toBe(2)
+    expect(getRuns()).toBe(2)
   })
 
   it('runCronTasks missing cron: throw by default, noop when configured', async () => {
