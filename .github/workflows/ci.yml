@@ -32,7 +32,7 @@ jobs:
         with:
           node-version: lts/*
           cache: pnpm
-      - run: pnpm install
+      - run: pnpm --filter '!docs' install --frozen-lockfile
       - run: pnpm typecheck
 
   test:
@@ -48,5 +48,5 @@ jobs:
         with:
           node-version: lts/*
           cache: pnpm
-      - run: pnpm install
+      - run: pnpm --filter '!docs' install --frozen-lockfile
       - run: pnpm test
