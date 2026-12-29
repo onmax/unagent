@@ -8,6 +8,10 @@ import { compileFilter } from '../filter'
 import { extractSnippet } from '../utils/extract-snippet'
 import { BaseVectorAdapter } from './base'
 
+function createVectorsTableSql(dimensions: number): string {
+  return `CREATE VIRTUAL TABLE IF NOT EXISTS vectors USING vec0(embedding float[${dimensions}])`
+}
+
 async function loadSqliteVec(db: SqliteDatabaseLike): Promise<void> {
   let mod: any
   try {
@@ -52,10 +56,7 @@ export async function createSqliteVecAdapter(dbPath: string | undefined, embeddi
     )
   `)
 
-  db.exec(`
-    CREATE VIRTUAL TABLE IF NOT EXISTS vectors
-    USING vec0(embedding float[${dimensions}])
-  `)
+  db.exec(createVectorsTableSql(dimensions))
 
   return new SqliteVecAdapter(db as unknown as SqliteDatabaseLike, embedder, dimensions)
 }
@@ -205,8 +206,19 @@ export class SqliteVecAdapter extends BaseVectorAdapter {
   }
 
   override async clear(): Promise<void> {
-    this.db.exec('DELETE FROM vectors')
-    this.db.exec('DELETE FROM vector_metadata')
+    this.db.prepare('BEGIN').run()
+
+    try {
+      // sqlite-vec never frees chunks that were emptied before 0.1.7, so deleting the rows would keep them.
+      this.db.exec('DROP TABLE vectors')
+      this.db.exec(createVectorsTableSql(this.dimensions))
+      this.db.exec('DELETE FROM vector_metadata')
+      this.db.prepare('COMMIT').run()
+    }
+    catch (error) {
+      this.db.prepare('ROLLBACK').run()
+      throw error
+    }
   }
 
   override async close(): Promise<void> {

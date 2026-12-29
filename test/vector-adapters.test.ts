@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { CloudflareVectorAdapter } from '../src/vector/adapters/cloudflare'
 import { PgvectorAdapter } from '../src/vector/adapters/pgvector'
-import { SqliteVecAdapter } from '../src/vector/adapters/sqlite-vec'
+import { createSqliteVecAdapter, SqliteVecAdapter } from '../src/vector/adapters/sqlite-vec'
 import { UpstashVectorAdapter } from '../src/vector/adapters/upstash'
 import { NotSupportedError } from '../src/vector/errors'
 
@@ -84,5 +84,61 @@ describe('vector adapters', () => {
     const embedder = vi.fn(async () => [[0.1, 0.2]])
     const adapter = new SqliteVecAdapter(db, embedder, 3)
     await expect(adapter.index([{ id: '1', content: 'a' }])).rejects.toThrow('Vector dimension mismatch')
+  })
+
+  describe('sqlite-vec storage', () => {
+    const docs = Array.from({ length: 1500 }, (_, i) => ({ id: `doc${i}`, content: `${i}` }))
+    const ids = docs.map(doc => doc.id)
+
+    async function setup() {
+      const adapter = await createSqliteVecAdapter(undefined, {
+        resolve: async () => ({ embedder: async texts => texts.map(text => [Number(text), 1]), dimensions: 2 }),
+      })
+      const { db } = adapter.sqliteVec
+      const count = (table: string) => (db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n
+      return { adapter, db, count }
+    }
+
+    it('clear and remove free the emptied chunks', async () => {
+      const { adapter, count } = await setup()
+      await adapter.index(docs)
+      const chunks = count('vectors_chunks')
+
+      await adapter.clear()
+      await adapter.index(docs)
+      expect(count('vectors_chunks')).toBe(chunks)
+
+      await adapter.remove(ids)
+      await adapter.index(docs)
+      expect(count('vectors_chunks')).toBe(chunks)
+      expect((await adapter.search('7', { limit: 1 }))[0]!.id).toBe('doc7')
+      await adapter.close()
+    })
+
+    it('clear frees dead chunks left by older sqlite-vec versions', async () => {
+      const { adapter, db, count } = await setup()
+      await adapter.index(docs)
+      const chunks = count('vectors_chunks')
+      // Same on-disk state as rows deleted before sqlite-vec 0.1.7: chunk kept, no row pointing to it.
+      // Newer Node versions block writes to the internal tables unless defensive mode is off.
+      ;(db as { enableDefensive?: (active: boolean) => void }).enableDefensive?.(false)
+      db.exec('UPDATE vectors_chunks SET validity = zeroblob(length(validity)); DELETE FROM vectors_rowids; DELETE FROM vector_metadata')
+
+      await adapter.clear()
+      await adapter.index(docs)
+      expect(count('vectors_chunks')).toBe(chunks)
+      await adapter.close()
+    })
+
+    it('clear keeps vectors and metadata when it fails halfway', async () => {
+      const { adapter, db, count } = await setup()
+      await adapter.index(docs)
+      db.exec(`CREATE TRIGGER fail BEFORE DELETE ON vector_metadata BEGIN SELECT RAISE(ABORT, 'interrupted'); END`)
+
+      await expect(adapter.clear()).rejects.toThrow('interrupted')
+      expect(count('vectors_rowids')).toBe(docs.length)
+      expect(count('vector_metadata')).toBe(docs.length)
+      await adapter.close()
+    })
   })
 })
