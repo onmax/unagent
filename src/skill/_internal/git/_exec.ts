@@ -8,6 +8,7 @@ export interface GitExecOptions {
 export function git(args: string[], opts?: GitExecOptions): string {
   const result = spawnSync('git', args, {
     cwd: opts?.cwd,
+    env: { GIT_TERMINAL_PROMPT: '0', ...process.env },
     timeout: opts?.timeout,
     encoding: 'utf8',
     stdio: ['pipe', 'pipe', 'pipe'],
