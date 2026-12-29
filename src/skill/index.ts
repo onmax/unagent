@@ -1,6 +1,7 @@
 export * from './batch'
 export * from './discover'
-export * from './install'
+export { installSkill } from './install'
+export type { InstallSkillErrorEntry, InstallSkillOptions, InstallSkillResult, InstallSkillResultEntry } from './install'
 export * from './list'
 export * from './npm'
 export * from './parse'
