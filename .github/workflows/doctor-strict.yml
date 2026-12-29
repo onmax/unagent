@@ -21,4 +21,8 @@ jobs:
       - name: Check changed library code
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-        run: npx --yes vite-doctor@0.9.4 src --strict --no-cache --max-warnings 0 --since "$BASE" --format text
+        run: |
+          if git diff --quiet "$BASE" HEAD -- src; then
+            exit 0
+          fi
+          npx --yes vite-doctor@0.9.4 src --strict --no-cache --max-warnings 0 --since "$BASE" --format text
