@@ -2,7 +2,7 @@ import type { CloudflareProcessInfo, CloudflareSandboxStub } from '../src/sandbo
 import type { ChildProcess, ChildProcessOutput, ChildProcessStatus, DenoSandboxInstance } from '../src/sandbox/types/deno'
 import type { VercelCommandResult, VercelSandboxInstance } from '../src/sandbox/types/vercel'
 import { Readable } from 'node:stream'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CloudflareSandboxAdapter } from '../src/sandbox/adapters/cloudflare'
 import { DenoSandboxAdapter } from '../src/sandbox/adapters/deno'
 import { VercelSandboxAdapter } from '../src/sandbox/adapters/vercel'
@@ -252,5 +252,63 @@ describe('sandbox adapters', () => {
     expect(result.line).toContain('ready')
     const logs = await process.logs()
     expect(logs.stdout).toContain('ready')
+  })
+})
+
+describe.each([
+  {
+    provider: 'deno',
+    start: (exit: Promise<number>) => {
+      const status = exit.then(code => ({ success: code === 0, code, signal: null }))
+      return new DenoSandboxAdapter(createDenoSandboxStub({
+        spawn: async () => ({ status }) as ChildProcess,
+      })).startProcess('demo')
+    },
+  },
+  {
+    provider: 'vercel',
+    start: (exit: Promise<number>) => {
+      const instance = {
+        runCommand: async () => ({ wait: () => exit.then(exitCode => ({ exitCode })) }),
+      } as unknown as VercelSandboxInstance
+      return new VercelSandboxAdapter('vercel-1', instance, { runtime: 'node24', createdAt: '' }).startProcess('demo')
+    },
+  },
+])('$provider process.wait(timeout)', ({ start }) => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('leaves no timer behind once the command exits', async () => {
+    const process = await start(Promise.resolve(3))
+
+    await expect(Promise.all([process.wait(10_000), process.wait(10_000)])).resolves.toEqual([{ exitCode: 3 }, { exitCode: 3 }])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('leaves no timer behind when the command rejects', async () => {
+    const process = await start(Promise.reject(new Error('connection lost')))
+
+    await expect(process.wait(10_000)).rejects.toThrow('connection lost')
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('times out one wait without ending a longer one', async () => {
+    let exit!: (code: number) => void
+    const process = await start(new Promise(resolve => exit = resolve))
+    const short = expect(process.wait(100)).rejects.toMatchObject({ code: 'TIMEOUT' })
+    const long = process.wait(10_000)
+
+    await vi.advanceTimersByTimeAsync(100)
+    await short
+    expect(vi.getTimerCount()).toBe(1)
+
+    exit(0)
+    await expect(long).resolves.toEqual({ exitCode: 0 })
+    expect(vi.getTimerCount()).toBe(0)
   })
 })
