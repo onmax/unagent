@@ -253,4 +253,84 @@ describe('sandbox adapters', () => {
     const logs = await process.logs()
     expect(logs.stdout).toContain('ready')
   })
+
+  describe.each(['deno', 'vercel'] as const)('%s waitForLog scanning', (provider) => {
+    async function startStreamingProcess() {
+      let stdout!: ReadableStreamDefaultController<Uint8Array>
+      let stderr!: ReadableStreamDefaultController<Uint8Array>
+      const encoder = new TextEncoder()
+      const streams = {
+        stdout: new ReadableStream<Uint8Array>({ start: (controller) => { stdout = controller } }),
+        stderr: new ReadableStream<Uint8Array>({ start: (controller) => { stderr = controller } }),
+      }
+      const pushed: Array<{ stream: 'stdout' | 'stderr', data: string }> = []
+      let wake = (): void => {}
+      async function* vercelLogs() {
+        while (true) {
+          while (pushed.length)
+            yield pushed.shift()!
+          await new Promise<void>((resolve) => {
+            wake = resolve
+          })
+        }
+      }
+
+      const adapter = provider === 'deno'
+        ? new DenoSandboxAdapter({
+            id: 'deno-stream',
+            spawn: async () => ({ ...streams, status: new Promise(() => {}) }),
+          } as unknown as DenoSandboxInstance)
+        : new VercelSandboxAdapter('vercel-stream', {
+            runCommand: async () => ({ logs: vercelLogs }),
+          } as unknown as VercelSandboxInstance, { runtime: 'node24', createdAt: '' })
+
+      const push = async (data: string, stream: 'stdout' | 'stderr' = 'stdout'): Promise<void> => {
+        if (provider === 'deno') {
+          (stream === 'stdout' ? stdout : stderr).enqueue(encoder.encode(data))
+        }
+        else {
+          pushed.push({ stream, data })
+          wake()
+        }
+        await new Promise(resolve => setImmediate(resolve))
+      }
+      return { process: await adapter.startProcess('dev'), push }
+    }
+
+    it('tests each finished line once', async () => {
+      const { process, push } = await startStreamingProcess()
+      const test = vi.spyOn(RegExp.prototype, 'test')
+      try {
+        const match = process.waitForLog(/^ready$/)
+        for (let i = 0; i < 20; i++)
+          await push(`line ${i}\n`)
+        await push('ready\n')
+        await expect(match).resolves.toEqual({ line: 'ready' })
+        const tested = test.mock.calls.map(([line]) => line).filter(line => line.startsWith('line '))
+        expect(tested).toEqual(Array.from({ length: 20 }, (_, i) => `line ${i}`))
+      }
+      finally {
+        test.mockRestore()
+      }
+    })
+
+    it('matches a line split across chunks while the other stream interleaves', async () => {
+      const { process, push } = await startStreamingProcess()
+      await process.logs()
+      await push('booting\nserver re')
+      const match = process.waitForLog(/^server ready/)
+      await push('warning\n', 'stderr')
+      await push('ady on 3000')
+      await expect(match).resolves.toEqual({ line: 'server ready on 3000' })
+    })
+
+    it('finds earlier output on a later call', async () => {
+      const { process, push } = await startStreamingProcess()
+      const first = process.waitForLog('second')
+      await push('first\n')
+      await push('second\n')
+      await expect(first).resolves.toEqual({ line: 'second' })
+      await expect(process.waitForLog('first')).resolves.toEqual({ line: 'first' })
+    })
+  })
 })
