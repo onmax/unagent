@@ -13,6 +13,6 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      - run: pnpm install
+      - run: pnpm --filter '!docs' install --frozen-lockfile
       - run: pnpm build
       - run: npx pkg-pr-new publish --pnpm
