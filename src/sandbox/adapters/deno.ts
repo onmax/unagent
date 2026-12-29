@@ -127,11 +127,14 @@ class DenoProcessHandle implements SandboxProcess {
   }
 
   async wait(timeout?: number): Promise<{ exitCode: number }> {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined
     const waitResult = timeout
       ? await Promise.race([
           this.process.status,
-          new Promise<never>((_, reject) => setTimeout(() => reject(new SandboxError('Process wait timeout', 'TIMEOUT')), timeout)),
-        ])
+          new Promise<never>((_, reject) => {
+            timeoutId = setTimeout(() => reject(new SandboxError('Process wait timeout', 'TIMEOUT')), timeout)
+          }),
+        ]).finally(() => clearTimeout(timeoutId))
       : await this.process.status
 
     return { exitCode: waitResult.code }
