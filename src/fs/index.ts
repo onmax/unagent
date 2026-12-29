@@ -22,9 +22,44 @@ export interface VirtualFS {
   stat: (path: string) => Promise<FileStat>
 }
 
+// Maps a directory prefix ('/', '/src/') to the full paths one level below it.
+// An entry never stays empty, and every ancestor of an entry is linked too.
+type ChildIndex = Map<string, Set<string>>
+
+function linkPath(children: ChildIndex, path: string): void {
+  while (path) {
+    const slash = path.lastIndexOf('/')
+    const prefix = path.slice(0, slash + 1)
+    const siblings = children.get(prefix)
+    if (siblings) {
+      siblings.add(path)
+      return
+    }
+    children.set(prefix, new Set([path]))
+    path = path.slice(0, slash)
+  }
+}
+
+function unlinkPath(children: ChildIndex, paths: { has: (path: string) => boolean }, path: string): void {
+  // '/' is reached only from '//x', where it stands for an empty name, not the root directory.
+  while (path && !children.has(`${path}/`) && (path === '/' || !paths.has(path))) {
+    const slash = path.lastIndexOf('/')
+    const prefix = path.slice(0, slash + 1)
+    const siblings = children.get(prefix)
+    siblings?.delete(path)
+    if (siblings?.size)
+      return
+    children.delete(prefix)
+    path = path.slice(0, slash)
+  }
+}
+
 export class InMemoryFS implements VirtualFS {
   private files = new Map<string, string>()
   private dirs = new Set<string>(['/'])
+  // Separate indexes keep readdir listing names that hold files before empty directories.
+  private fileChildren: ChildIndex = new Map()
+  private dirChildren: ChildIndex = new Map()
 
   private normalizePath(path: string): string {
     return ensureLeadingSlash(path)
@@ -43,6 +78,8 @@ export class InMemoryFS implements VirtualFS {
     const dir = dirname(p)
     if (dir !== '/' && !this.dirs.has(dir))
       throw new Error(`ENOENT: no such directory: ${dir}`)
+    if (!this.files.has(p))
+      linkPath(this.fileChildren, p)
     this.files.set(p, content)
   }
 
@@ -59,24 +96,23 @@ export class InMemoryFS implements VirtualFS {
     const entries = new Set<string>()
     const prefix = p === '/' ? '/' : `${p}/`
 
-    for (const filePath of this.files.keys()) {
-      if (filePath.startsWith(prefix)) {
-        const relative = filePath.slice(prefix.length)
-        const name = relative.split('/')[0]
-        if (name)
-          entries.add(name)
-      }
-    }
-    for (const dirPath of this.dirs) {
-      if (dirPath.startsWith(prefix) && dirPath !== p) {
-        const relative = dirPath.slice(prefix.length)
-        const name = relative.split('/')[0]
+    for (const children of [this.fileChildren, this.dirChildren]) {
+      for (const child of children.get(prefix) ?? []) {
+        const name = child.slice(prefix.length)
         if (name)
           entries.add(name)
       }
     }
 
     return [...entries]
+  }
+
+  private addDir(path: string): void {
+    if (this.dirs.has(path))
+      return
+    this.dirs.add(path)
+    if (path !== '/')
+      linkPath(this.dirChildren, path)
   }
 
   async mkdir(path: string, options?: { recursive?: boolean }): Promise<void> {
@@ -89,22 +125,22 @@ export class InMemoryFS implements VirtualFS {
       let current = ''
       for (const part of parts) {
         current += `/${part}`
-        this.dirs.add(current)
+        this.addDir(current)
       }
     }
     else {
       const parent = dirname(p)
       if (parent !== '/' && !this.dirs.has(parent))
         throw new Error(`ENOENT: no such directory: ${parent}`)
-      this.dirs.add(p)
+      this.addDir(p)
     }
   }
 
   async rm(path: string, options?: { recursive?: boolean }): Promise<void> {
     const p = this.normalizePath(path)
 
-    if (this.files.has(p)) {
-      this.files.delete(p)
+    if (this.files.delete(p)) {
+      unlinkPath(this.fileChildren, this.files, p)
       return
     }
 
@@ -112,19 +148,22 @@ export class InMemoryFS implements VirtualFS {
       throw new Error(`ENOENT: no such file or directory: ${p}`)
 
     const prefix = p === '/' ? '/' : `${p}/`
-    const hasChildren = [...this.files.keys()].some(f => f.startsWith(prefix))
-      || [...this.dirs].some(d => d.startsWith(prefix) && d !== p)
+    const hasChildren = this.fileChildren.has(prefix) || this.dirChildren.has(prefix)
 
     if (hasChildren && !options?.recursive)
       throw new Error(`ENOTEMPTY: directory not empty: ${p}`)
 
-    for (const filePath of this.files.keys()) {
-      if (filePath.startsWith(prefix))
-        this.files.delete(filePath)
-    }
-    for (const dirPath of this.dirs) {
-      if (dirPath.startsWith(prefix) || dirPath === p)
-        this.dirs.delete(dirPath)
+    this.dirs.delete(p)
+    for (const [children, paths] of [[this.fileChildren, this.files], [this.dirChildren, this.dirs]] as const) {
+      const pending = [prefix]
+      for (const current of pending) {
+        for (const child of children.get(current) ?? []) {
+          paths.delete(child)
+          pending.push(`${child}/`)
+        }
+        children.delete(current)
+      }
+      unlinkPath(children, paths, p)
     }
   }
 

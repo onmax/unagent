@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'pathe'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createFSFromStorage, InMemoryFS, OverlayFS, RealFS } from '../src/fs'
 
 describe('fs', () => {
@@ -66,6 +66,58 @@ describe('fs', () => {
       await fs.mkdir('/dir')
       const stat = await fs.stat('/dir')
       expect(stat.isDirectory).toBe(true)
+    })
+
+    it('does not visit the rest of the tree in readdir and rm', async () => {
+      const fs = new InMemoryFS()
+      for (let i = 0; i < 1000; i++) {
+        await fs.mkdir(`/dir${i}`)
+        await fs.writeFile(`/dir${i}/file.txt`, 'content')
+      }
+
+      const steps = [new Map().keys(), new Set().values()].map(iterator => vi.spyOn(Object.getPrototypeOf(iterator), 'next'))
+      let visited: number
+      let entries: string[]
+      try {
+        entries = await fs.readdir('/dir500')
+        await fs.rm('/dir500/file.txt')
+        await fs.rm('/dir500')
+        await fs.rm('/dir501', { recursive: true })
+        visited = steps.reduce((total, step) => total + step.mock.calls.length, 0)
+      }
+      finally {
+        steps.forEach(step => step.mockRestore())
+      }
+
+      expect(entries).toEqual(['file.txt'])
+      expect(visited).toBeLessThan(50)
+      expect(await fs.readdir('/')).toHaveLength(998)
+    })
+
+    it('lists names that hold files before empty directories', async () => {
+      const fs = new InMemoryFS()
+      await fs.mkdir('/empty')
+      await fs.mkdir('/src/lib', { recursive: true })
+      await fs.writeFile('/README.md', 'readme')
+      await fs.writeFile('/src/lib/a.ts', 'a')
+      expect(await fs.readdir('/')).toEqual(['README.md', 'src', 'empty'])
+    })
+
+    it('keeps listings correct through repeated create and delete', async () => {
+      const fs = new InMemoryFS()
+      for (let i = 0; i < 3; i++) {
+        await fs.mkdir('/a/b', { recursive: true })
+        await fs.writeFile('/a/b/one.txt', '1')
+        await fs.writeFile('/a/b/two.txt', '2')
+        await expect(fs.rm('/a')).rejects.toThrow('ENOTEMPTY')
+
+        await fs.rm('/a/b/one.txt')
+        expect(await fs.readdir('/a/b')).toEqual(['two.txt'])
+        await fs.rm('/a/b', { recursive: true })
+        expect(await fs.readdir('/a')).toEqual([])
+        await fs.rm('/a')
+        expect(await fs.readdir('/')).toEqual([])
+      }
     })
   })
 
