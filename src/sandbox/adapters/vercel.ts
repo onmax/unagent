@@ -4,6 +4,7 @@ import { Buffer } from 'node:buffer'
 import { Readable, Writable } from 'node:stream'
 import { NotSupportedError, SandboxError } from '../errors'
 import { BaseSandboxAdapter } from './base'
+import { LogScanner } from './log-scanner'
 
 class VercelProcessHandle implements SandboxProcess {
   readonly id: string
@@ -16,6 +17,7 @@ class VercelProcessHandle implements SandboxProcess {
   private logsPumpDone = false
   private logsPumpError?: unknown
   private logEventWaiters: Array<() => void> = []
+  private logScanners = new Set<LogScanner>()
   private resolvePortUrl?: (port: number) => string
 
   constructor(id: string, command: string, cmdResult: VercelSandboxCommandResult, resolvePortUrl?: (port: number) => string) {
@@ -36,6 +38,12 @@ class VercelProcessHandle implements SandboxProcess {
     }
   }
 
+  private appendToScanners(stream: 'stdout' | 'stderr', chunk: string): void {
+    for (const scanner of this.logScanners) {
+      scanner.append(stream, chunk)
+    }
+  }
+
   private startLogsPump(): void {
     if (this.logsPump) {
       return
@@ -50,9 +58,11 @@ class VercelProcessHandle implements SandboxProcess {
         for await (const log of this.logsGenerator!) {
           if (log.stream === 'stdout') {
             this.collectedStdout += log.data
+            this.appendToScanners('stdout', log.data)
           }
           else {
             this.collectedStderr += log.data
+            this.appendToScanners('stderr', log.data)
           }
           this.notifyLogEvent()
         }
@@ -90,16 +100,6 @@ class VercelProcessHandle implements SandboxProcess {
     })
   }
 
-  private findMatchingLine(regex: RegExp): string | undefined {
-    const combined = `${this.collectedStdout}\n${this.collectedStderr}`
-    for (const line of combined.split('\n')) {
-      if (regex.test(line)) {
-        return line
-      }
-    }
-    return undefined
-  }
-
   async logs(): Promise<{ stdout: string, stderr: string }> {
     this.startLogsPump()
     await this.waitForLogEvent(10)
@@ -126,33 +126,40 @@ class VercelProcessHandle implements SandboxProcess {
       : new RegExp(pattern.source, pattern.flags.replace(/g/g, ''))
 
     this.startLogsPump()
-    let matchedLine = this.findMatchingLine(regex)
-    if (matchedLine) {
-      return { line: matchedLine }
-    }
+    const scanner = new LogScanner(regex, this.collectedStdout, this.collectedStderr)
+    this.logScanners.add(scanner)
+    try {
+      let matchedLine = scanner.findMatchingLine()
+      if (matchedLine) {
+        return { line: matchedLine }
+      }
 
-    while (Date.now() - startTime < timeout) {
+      while (Date.now() - startTime < timeout) {
+        if (this.logsPumpError) {
+          throw this.logsPumpError
+        }
+
+        if (this.logsPumpDone) {
+          throw new SandboxError(`Process exited before log pattern was found: ${pattern}`, 'PROCESS_EXITED')
+        }
+
+        const remaining = timeout - (Date.now() - startTime)
+        await this.waitForLogEvent(Math.min(remaining, 200))
+        matchedLine = scanner.findMatchingLine()
+        if (matchedLine) {
+          return { line: matchedLine }
+        }
+      }
+
       if (this.logsPumpError) {
         throw this.logsPumpError
       }
 
-      if (this.logsPumpDone) {
-        throw new SandboxError(`Process exited before log pattern was found: ${pattern}`, 'PROCESS_EXITED')
-      }
-
-      const remaining = timeout - (Date.now() - startTime)
-      await this.waitForLogEvent(Math.min(remaining, 200))
-      matchedLine = this.findMatchingLine(regex)
-      if (matchedLine) {
-        return { line: matchedLine }
-      }
+      throw new SandboxError(`Timeout waiting for log pattern: ${pattern}`, 'TIMEOUT')
     }
-
-    if (this.logsPumpError) {
-      throw this.logsPumpError
+    finally {
+      this.logScanners.delete(scanner)
     }
-
-    throw new SandboxError(`Timeout waiting for log pattern: ${pattern}`, 'TIMEOUT')
   }
 
   async waitForPort(port: number, opts?: SandboxWaitForPortOptions): Promise<void> {

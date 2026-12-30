@@ -2,6 +2,7 @@ import type { SandboxCapabilities, SandboxExecOptions, SandboxExecResult, Sandbo
 import type { DenoSandboxChildProcess, DenoSandboxInstance, DenoSandboxNamespace, DenoSandboxSpawnOptions, DenoSandboxVsCode, DenoSandboxVsCodeOptions, SandboxDeno, SandboxEnv, SandboxFs } from '../types/deno'
 import { NotSupportedError, SandboxError } from '../errors'
 import { BaseSandboxAdapter } from './base'
+import { LogScanner } from './log-scanner'
 
 async function readStream(stream: ReadableStream<Uint8Array>, onChunk?: (chunk: string) => void): Promise<{ text: string }> {
   const reader = stream.getReader()
@@ -33,6 +34,7 @@ class DenoProcessHandle implements SandboxProcess {
   private logsPumpDone = false
   private logsPumpError?: unknown
   private logEventWaiters: Array<() => void> = []
+  private logScanners = new Set<LogScanner>()
 
   constructor(id: string, command: string, process: DenoSandboxChildProcess, sandbox: DenoSandboxInstance) {
     this.id = id
@@ -45,6 +47,12 @@ class DenoProcessHandle implements SandboxProcess {
     const waiters = this.logEventWaiters.splice(0, this.logEventWaiters.length)
     for (const waiter of waiters) {
       waiter()
+    }
+  }
+
+  private appendToScanners(stream: 'stdout' | 'stderr', chunk: string): void {
+    for (const scanner of this.logScanners) {
+      scanner.append(stream, chunk)
     }
   }
 
@@ -62,12 +70,14 @@ class DenoProcessHandle implements SandboxProcess {
         if (stdoutStream) {
           tasks.push(readStream(stdoutStream, (chunk) => {
             this.stdout += chunk
+            this.appendToScanners('stdout', chunk)
             this.notifyLogEvent()
           }).then(() => {}))
         }
         if (stderrStream) {
           tasks.push(readStream(stderrStream, (chunk) => {
             this.stderr += chunk
+            this.appendToScanners('stderr', chunk)
             this.notifyLogEvent()
           }).then(() => {}))
         }
@@ -106,16 +116,6 @@ class DenoProcessHandle implements SandboxProcess {
     })
   }
 
-  private findMatchingLine(regex: RegExp): string | undefined {
-    const combined = `${this.stdout}\n${this.stderr}`
-    for (const line of combined.split('\n')) {
-      if (regex.test(line)) {
-        return line
-      }
-    }
-    return undefined
-  }
-
   async kill(signal?: string): Promise<void> {
     await this.process.kill(signal)
   }
@@ -144,37 +144,44 @@ class DenoProcessHandle implements SandboxProcess {
       : new RegExp(pattern.source, pattern.flags.replace(/g/g, ''))
 
     this.startLogsPump()
-    let matchedLine = this.findMatchingLine(regex)
-    if (matchedLine) {
-      return { line: matchedLine }
-    }
+    const scanner = new LogScanner(regex, this.stdout, this.stderr)
+    this.logScanners.add(scanner)
+    try {
+      let matchedLine = scanner.findMatchingLine()
+      if (matchedLine) {
+        return { line: matchedLine }
+      }
 
-    while (Date.now() - startTime < timeout) {
+      while (Date.now() - startTime < timeout) {
+        if (this.logsPumpError) {
+          throw this.logsPumpError
+        }
+
+        if (this.logsPumpDone) {
+          matchedLine = scanner.findMatchingLine()
+          if (matchedLine) {
+            return { line: matchedLine }
+          }
+          throw new SandboxError(`Process exited before log pattern was found: ${pattern}`, 'PROCESS_EXITED')
+        }
+
+        const remaining = timeout - (Date.now() - startTime)
+        await this.waitForLogEvent(Math.min(remaining, 200))
+        matchedLine = scanner.findMatchingLine()
+        if (matchedLine) {
+          return { line: matchedLine }
+        }
+      }
+
       if (this.logsPumpError) {
         throw this.logsPumpError
       }
 
-      if (this.logsPumpDone) {
-        matchedLine = this.findMatchingLine(regex)
-        if (matchedLine) {
-          return { line: matchedLine }
-        }
-        throw new SandboxError(`Process exited before log pattern was found: ${pattern}`, 'PROCESS_EXITED')
-      }
-
-      const remaining = timeout - (Date.now() - startTime)
-      await this.waitForLogEvent(Math.min(remaining, 200))
-      matchedLine = this.findMatchingLine(regex)
-      if (matchedLine) {
-        return { line: matchedLine }
-      }
+      throw new SandboxError(`Timeout waiting for log pattern: ${pattern}`, 'TIMEOUT')
     }
-
-    if (this.logsPumpError) {
-      throw this.logsPumpError
+    finally {
+      this.logScanners.delete(scanner)
     }
-
-    throw new SandboxError(`Timeout waiting for log pattern: ${pattern}`, 'TIMEOUT')
   }
 
   async waitForPort(port: number, opts?: SandboxWaitForPortOptions): Promise<void> {
