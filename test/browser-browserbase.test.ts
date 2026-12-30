@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import * as loader from '../src/_internal/dynamic-import'
 import { createBrowser } from '../src/browser'
 
 const sessionsCreate = vi.fn()
@@ -28,6 +29,45 @@ vi.mock('playwright', () => ({
 describe('browser/browserbase provider', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+  })
+
+  it.each([
+    ['missing', /playwright load failed/],
+    ['incompatible', /chromium.connectOverCDP is not available/],
+  ] as const)('avoids creating a session when playwright is %s', async (mode, message) => {
+    const load = loader.dynamicImport
+    const spy = vi.spyOn(loader, 'dynamicImport').mockImplementation(async (name) => {
+      if (name !== 'playwright')
+        return load(name)
+      if (mode === 'missing')
+        throw new Error('module unavailable')
+      return { chromium: { connectOverCDP: true } }
+    })
+    try {
+      const client = await createBrowser({
+        provider: { name: 'browserbase', apiKey: 'api-key', projectId: 'project-id' },
+      })
+      expect(spy).not.toHaveBeenCalled()
+      await expect(client.newSession()).rejects.toThrow(message)
+      expect(sessionsCreate).not.toHaveBeenCalled()
+      expect(sessionsUpdate).not.toHaveBeenCalled()
+      await client.close()
+    }
+    finally {
+      spy.mockRestore()
+    }
+  })
+
+  it.each([undefined, 'wss://browserbase.example/ws'])('releases the session if connection fails with URL %s', async (connectUrl) => {
+    sessionsCreate.mockResolvedValue({ id: 'sess-3', connectUrl })
+    connectOverCDP.mockRejectedValue(new Error('connection failed'))
+    const client = await createBrowser({
+      provider: { name: 'browserbase', apiKey: 'api-key', projectId: 'project-id' },
+    })
+    await expect(client.newSession()).rejects.toThrow(connectUrl ? 'connection failed' : 'missing connectUrl')
+    await client.close()
+    expect(sessionsUpdate).toHaveBeenCalledTimes(1)
+    expect(sessionsUpdate).toHaveBeenCalledWith('sess-3', { projectId: 'project-id', status: 'REQUEST_RELEASE' })
   })
 
   it('creates a browserbase session and requests release on close', async () => {
