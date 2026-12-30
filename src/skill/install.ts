@@ -1,3 +1,4 @@
+import type { ParsedSource } from './_internal/source/parse'
 import type { DiscoveredSkill } from './discover'
 import type { ResolvedAgent } from './resolve'
 import { rmSync } from 'node:fs'
@@ -32,7 +33,20 @@ export interface InstallSkillResult {
   errors: InstallSkillErrorEntry[]
 }
 
+/** Successful clones by repository and ref, mapped to their temp directory. */
+export type SkillClones = Map<string, string>
+
 export async function installSkill(options: InstallSkillOptions): Promise<InstallSkillResult> {
+  const clones: SkillClones = new Map()
+  try {
+    return await installSkillFromClones(options, clones)
+  }
+  finally {
+    removeClones(clones)
+  }
+}
+
+export async function installSkillFromClones(options: InstallSkillOptions, clones: SkillClones): Promise<InstallSkillResult> {
   const { source, skills: skillNames, agents: agentIds, mode = 'symlink' } = options
   const cwd = options.cwd ?? process.cwd()
 
@@ -42,7 +56,6 @@ export async function installSkill(options: InstallSkillOptions): Promise<Instal
   // 1. Parse source
   const parsed = parseSource(source)
   let skillsDir: string
-  let cloneRoot: string | undefined
 
   function isPathWithin(child: string, parent: string): boolean {
     const p = normalize(parent).replace(/\/+$/, '')
@@ -63,25 +76,22 @@ export async function installSkill(options: InstallSkillOptions): Promise<Instal
     skillsDir = resolveLocalSourcePath(parsed.raw)
   }
   else {
-    // Clone to temp
-    const repoUrl = parsed.type === 'github'
-      ? `https://github.com/${parsed.owner}/${parsed.repo}.git`
-      : parsed.type === 'gitlab'
-        ? `https://gitlab.com/${parsed.owner}/${parsed.repo}.git`
-        : parsed.url || parsed.raw
-
-    const result = cloneToTemp(repoUrl, { branch: parsed.ref, depth: 1 })
-    if (!result.success) {
-      return { success: false, installed, errors: [{ skill: '*', agent: '*', error: result.error || 'Failed to clone' }] }
+    const key = getCloneKey(parsed)
+    let cloneRoot = clones.get(key)
+    if (!cloneRoot) {
+      const result = cloneToTemp(getRepoUrl(parsed), { branch: parsed.ref, depth: 1 })
+      if (!result.success) {
+        return { success: false, installed, errors: [{ skill: '*', agent: '*', error: result.error || 'Failed to clone' }] }
+      }
+      cloneRoot = result.path
+      clones.set(key, cloneRoot)
     }
 
-    cloneRoot = result.path
     skillsDir = cloneRoot
 
     if (parsed.path) {
       const candidate = resolve(cloneRoot, parsed.path)
       if (!isPathWithin(candidate, cloneRoot)) {
-        cleanupTemp(cloneRoot)
         return { success: false, installed, errors: [{ skill: '*', agent: '*', error: `Invalid source path: ${parsed.path}` }] }
       }
       skillsDir = candidate
@@ -91,8 +101,6 @@ export async function installSkill(options: InstallSkillOptions): Promise<Instal
   // 3. Discover skills
   const discovered = discoverSkills(skillsDir, { recursive: true })
   if (discovered.length === 0) {
-    if (cloneRoot)
-      cleanupTemp(cloneRoot)
     return { success: false, installed, errors: [{ skill: '*', agent: '*', error: 'No skills found in source' }] }
   }
 
@@ -112,8 +120,6 @@ export async function installSkill(options: InstallSkillOptions): Promise<Instal
   // 5. Resolve target agents
   const targetAgents = resolveTargetAgents(agentIds)
   if (targetAgents.length === 0) {
-    if (cloneRoot)
-      cleanupTemp(cloneRoot)
     return { success: false, installed, errors: [{ skill: '*', agent: '*', error: 'No agents found or specified' }] }
   }
 
@@ -129,10 +135,6 @@ export async function installSkill(options: InstallSkillOptions): Promise<Instal
       }
     }
   }
-
-  // 7. Cleanup temp dir if cloned
-  if (cloneRoot)
-    cleanupTemp(cloneRoot)
 
   return { success: errors.length === 0, installed, errors }
 }
@@ -173,6 +175,27 @@ function installSkillToAgent(skill: DiscoveredSkill, agent: ResolvedAgent, ctx: 
   writeSkillLock(skillsDir, updated)
 
   return { success: true, path: destPath }
+}
+
+function getRepoUrl(parsed: ParsedSource): string {
+  if (parsed.type === 'github')
+    return `https://github.com/${parsed.owner}/${parsed.repo}.git`
+  if (parsed.type === 'gitlab')
+    return `https://gitlab.com/${parsed.owner}/${parsed.repo}.git`
+  return parsed.url || parsed.raw
+}
+
+export function getCloneKey(parsed: ParsedSource): string {
+  return JSON.stringify([getRepoUrl(parsed), parsed.ref])
+}
+
+export function removeClones(clones: SkillClones, keep: string[] = []): void {
+  for (const [key, path] of clones) {
+    if (!keep.includes(key)) {
+      cleanupTemp(path)
+      clones.delete(key)
+    }
+  }
 }
 
 function cleanupTemp(path: string): void {
