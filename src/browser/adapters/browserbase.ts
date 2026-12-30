@@ -31,6 +31,19 @@ export class BrowserbaseBrowserAdapter extends BaseBrowserAdapter<'browserbase'>
       throw new BrowserError('[browserbase] projectId is required (set provider.projectId or BROWSERBASE_PROJECT_ID)', 'INVALID_OPTIONS')
 
     const client = await this.getClient()
+
+    let playwright: any
+    try {
+      playwright = await dynamicImport('playwright')
+    }
+    catch (error) {
+      throw new BrowserError(`playwright load failed. Install it to use the Browserbase provider. Original error: ${error instanceof Error ? error.message : error}`)
+    }
+
+    const chromium = playwright?.chromium
+    if (typeof chromium?.connectOverCDP !== 'function')
+      throw new BrowserError('[browserbase] playwright chromium.connectOverCDP is not available', 'INVALID_RESPONSE')
+
     const createPayload = {
       projectId,
       ...(this.options.session || {}),
@@ -42,23 +55,12 @@ export class BrowserbaseBrowserAdapter extends BaseBrowserAdapter<'browserbase'>
 
     if (!sessionId)
       throw new BrowserError('[browserbase] session response is missing id', 'INVALID_RESPONSE')
-    if (!connectUrl)
-      throw new BrowserError('[browserbase] session response is missing connectUrl', 'INVALID_RESPONSE')
 
     let browser: any
 
     try {
-      let playwright: any
-      try {
-        playwright = await dynamicImport('playwright')
-      }
-      catch (error) {
-        throw new BrowserError(`playwright load failed. Install it to use the Browserbase provider. Original error: ${error instanceof Error ? error.message : error}`)
-      }
-
-      const chromium = playwright?.chromium
-      if (!chromium?.connectOverCDP)
-        throw new BrowserError('[browserbase] playwright chromium.connectOverCDP is not available', 'INVALID_RESPONSE')
+      if (!connectUrl)
+        throw new BrowserError('[browserbase] session response is missing connectUrl', 'INVALID_RESPONSE')
 
       browser = await chromium.connectOverCDP(connectUrl, this.options.connectOptions || {})
       const context = browser?.contexts?.()[0] || (typeof browser?.newContext === 'function' ? await browser.newContext(options?.contextOptions || {}) : undefined)
